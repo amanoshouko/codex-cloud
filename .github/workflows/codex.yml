@@ -1,0 +1,180 @@
+name: codex-cloud
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: '给 Codex 的任务说明（可多行）'
+        required: true
+        type: string
+      model:
+        description: '模型'
+        required: false
+        default: 'gpt-6.2-astra'
+        type: choice
+        options:
+          - gpt-6.2-astra
+          - gpt-6.3-astra
+          - gpt-6.2-sol
+      effort:
+        description: '推理档'
+        required: false
+        default: 'high'
+        type: choice
+        options:
+          - medium
+          - high
+          - xhigh
+          - max
+      assets_url:
+        description: '可选：素材压缩包直链，会解压到 assets/'
+        required: false
+        default: ''
+        type: string
+  issue_comment:
+    types: [created]
+
+concurrency:
+  group: codex-${{ github.event.issue.number || github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  codex:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request == null &&
+       github.event.comment.user.login == github.repository_owner &&
+       startsWith(github.event.comment.body, '!codex'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      MODEL: ${{ github.event.inputs.model || 'gpt-6.2-astra' }}
+      EFFORT: ${{ github.event.inputs.effort || 'high' }}
+      ASSETS_URL: ${{ github.event.inputs.assets_url || '' }}
+      PROMPT_INPUT: ${{ github.event.inputs.prompt || github.event.comment.body }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Codex CLI
+        run: |
+          npm install -g @openai/codex@0.178.0
+          codex --version
+
+      - name: Install ffmpeg / Blender / Python libs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg xvfb libgl1 libegl1 libxi6 libxrender1 libxkbcommon0 libsm6 unzip fonts-noto-cjk || true
+          ffmpeg -version | head -1
+          curl -L -sS -o /tmp/blender.tar.xz https://download.blender.org/release/Blender5.3/blender-5.3.1-linux-x64.tar.xz
+          sudo tar -xf /tmp/blender.tar.xz -C /opt
+          sudo ln -sf /opt/blender-5.3.1-linux-x64/blender /usr/local/bin/blender
+          blender --version | head -2
+          pip install --break-system-packages -q numpy pillow scipy || true
+
+      - name: Download assets (optional)
+        if: env.ASSETS_URL != ''
+        run: |
+          mkdir -p assets
+          curl -L -sS -o /tmp/assets.zip "$ASSETS_URL"
+          unzip -o -q /tmp/assets.zip -d assets
+          ls -la assets | head -30
+
+      - name: Codex auth
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          if [ -z "$CODEX_AUTH_JSON" ]; then
+            echo "::error::缺少仓库 secret：CODEX_AUTH_JSON（本机 %USERPROFILE%\\.codex\\auth.json 的内容）"
+            exit 1
+          fi
+          mkdir -p "$HOME/.codex"
+          printf '%s' "$CODEX_AUTH_JSON" > "$HOME/.codex/auth.json"
+          chmod 600 "$HOME/.codex/auth.json"
+          codex login status || true
+
+      - name: Prepare prompt
+        run: |
+          mkdir -p out
+          PROMPT="$PROMPT_INPUT"
+          if [ "${{ github.event_name }}" = "issue_comment" ]; then
+            PROMPT="${PROMPT#\!codex}"
+          fi
+          {
+            echo "你在 GitHub Actions 的云端 runner 里（Ubuntu，无 GPU，显示器 1920x1080 规格自行决定）。"
+            echo "仓库根目录就是工作目录；需要交付的文件一律写进 out/。请先读仓库里的 AGENTS.md。"
+            echo "---"
+            printf '%s\n' "$PROMPT"
+          } > "$RUNNER_TEMP/prompt.txt"
+          echo "---- PROMPT ----"; cat "$RUNNER_TEMP/prompt.txt"
+
+      - name: Run Codex
+        id: codex
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          codex exec --dangerously-bypass-approvals-and-sandbox --color never \
+            -m "$MODEL" -c model_reasoning_effort="$EFFORT" \
+            --output-last-message out/_summary.md \
+            "$(cat "$RUNNER_TEMP/prompt.txt")" 2>&1 | tee out/_codex_log.txt
+          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-out-${{ github.run_number }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Commit changes
+        if: always()
+        run: |
+          git config user.name "codex-cloud"
+          git config user.email "codex-cloud@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "codex cloud run #${GITHUB_RUN_NUMBER}"
+          git push || true
+
+      - name: Publish download release
+        if: always()
+        id: release
+        run: |
+          FILES=$(find out -maxdepth 3 -type f ! -name '_codex_log.txt' 2>/dev/null | head -60)
+          if [ -n "$FILES" ]; then
+            TAG="run-${GITHUB_RUN_NUMBER}"
+            gh release create "$TAG" $FILES --title "Codex 云端产出 #${GITHUB_RUN_NUMBER}" --notes-file out/_summary.md 2>/dev/null \
+              || gh release create "$TAG" $FILES --title "Codex 云端产出 #${GITHUB_RUN_NUMBER}" --notes "见仓库 Actions 日志"
+            echo "release_url=https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" >> "$GITHUB_OUTPUT"
+            echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          else
+            echo "out/ 里没有产物"
+            echo "release_url=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Comment back on issue
+        if: always() && github.event_name == 'issue_comment'
+        run: |
+          SUMMARY=$(head -c 2500 out/_summary.md 2>/dev/null || echo "(无摘要)")
+          gh issue comment ${{ github.event.issue.number }} --body "Codex 云端任务结束（run #${GITHUB_RUN_NUMBER}）
+          ${SUMMARY}
+
+          下载产物：${{ steps.release.outputs.release_url }}
+          运行日志：https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+      - name: Fail if Codex errored
+        if: steps.codex.outputs.exit_code != '0'
+        run: exit 1
